@@ -5467,6 +5467,49 @@ async def test_steady_commit_reads_role_requirements_a_bounded_number_of_times()
 
 
 @pytest.mark.asyncio
+async def test_sleep_to_limit_buffer_never_throttles_below_send_ahead_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A limit below the send-ahead floor must not open gaps between chunks."""
+    loop = asyncio.get_running_loop()
+    clock = ManualClock(now_us_value=1_000_000)
+    group = _DummyGroup(clients=[])
+    role = _make_role(min_buffer_us=500_000)
+    group.clients.append(_DummyClient([role]))
+
+    async def _advance_clock(delay: float) -> None:
+        clock.advance_us(round(delay * 1_000_000))
+
+    monkeypatch.setattr(asyncio, "sleep", _advance_clock)
+
+    stream = PushStream(loop=loop, clock=clock, group=group)
+    fmt = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+    for _ in range(10):
+        stream.prepare_audio(bytes(3840), fmt)  # 20 ms
+        await stream.commit_audio()
+        await stream.sleep_to_limit_buffer(100_000)
+
+    assert len(role.received) == 10
+    for previous, current in pairwise(role.received):
+        assert current.timestamp_us == previous.timestamp_us + previous.duration_us
+
+
+@pytest.mark.asyncio
+async def test_min_send_ahead_us_matches_commit_lead() -> None:
+    """The public floor equals the lead the first commit schedules."""
+    clock = ManualClock(now_us_value=1_000_000)
+    group = _DummyGroup(clients=[])
+    group.clients.append(_DummyClient([_make_role(min_buffer_us=500_000)]))
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=clock, group=group)
+    stream.prepare_audio(bytes(3840), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+
+    play_start = await stream.commit_audio()
+
+    assert stream.min_send_ahead_us == 500_000
+    assert play_start == clock.now_us() + stream.min_send_ahead_us
+
+
+@pytest.mark.asyncio
 async def test_historical_stale_filter_includes_output_delay() -> None:
     """Historical chunk between DEFAULT and DEFAULT+output_delay is filtered."""
     loop = asyncio.get_running_loop()

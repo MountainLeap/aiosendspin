@@ -1189,6 +1189,15 @@ class PushStream:
             return DEFAULT_INITIAL_DELAY_US
         return max(self._role_send_ahead_us(role, req=req) for _client, role, req in audio_roles)
 
+    @property
+    def min_send_ahead_us(self) -> int:
+        """Keep at least this much audio committed ahead of now, in microseconds.
+
+        Audio scheduled closer than this to the current time is shifted forward by
+        the next commit, which leaves a gap in the stream.
+        """
+        return self._min_send_ahead_us()
+
     def _role_hold_back_us(self, role: Role, req: AudioRequirements | None = None) -> int:
         """Return how much audio the role's resampler and encoder can hold back between commits."""
         if req is None:
@@ -1256,6 +1265,8 @@ class PushStream:
     async def sleep_to_limit_buffer(self, max_buffer_us: int) -> None:
         """Sleep until the furthest-ahead active channel is at most max_buffer_us ahead of now.
 
+        The effective limit never drops below `min_send_ahead_us`, since draining the
+        timeline below that floor makes the next commit shift audio forward and leave a gap.
         Only considers channels with active audio roles; stale channels from ungrouped
         players are ignored. Falls back to all channel timings when no roles are active
         to prevent a tight loop that starves the event loop.
@@ -1278,8 +1289,11 @@ class PushStream:
         max_timing_us = max(active_timings)
         now_us = self._clock.now_us()
         ahead_us = max_timing_us - now_us
-        effective_limit_us = max_buffer_us + max(
-            (role.get_output_delay_us() for _client, role, _req in audio_roles), default=0
+        # The floor already includes the output delay, so clamp the total, not the base.
+        effective_limit_us = max(
+            max_buffer_us
+            + max((role.get_output_delay_us() for _client, role, _req in audio_roles), default=0),
+            self._min_send_ahead_us(audio_roles),
         )
         if ahead_us > effective_limit_us:
             await asyncio.sleep(min((ahead_us - effective_limit_us) / 1_000_000, 1.0))
