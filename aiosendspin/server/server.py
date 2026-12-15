@@ -378,6 +378,8 @@ class SendspinServer:
         self._app: web.Application | None = None
         self._app_runner: web.AppRunner | None = None
         self._tcp_site: web.TCPSite | None = None
+        # Set while close() runs so connections that arrive meanwhile are not left open.
+        self._closing = False
         self._zc: AsyncZeroconf | None = None
         self._mdns_service: AsyncServiceInfo | None = None
         self._mdns_browser: AsyncServiceBrowser | None = None
@@ -678,6 +680,9 @@ class SendspinServer:
 
     async def on_client_connect(self, request: web.Request) -> web.StreamResponse:
         """Handle an incoming WebSocket connection from a Sendspin client."""
+        if self._closing:
+            logger.debug("Refusing client connection from %s: server is closing", request.remote)
+            raise web.HTTPServiceUnavailable(text="Server is closing")
         logger.debug("Incoming client connection from %s", request.remote)
 
         conn = SendspinConnection(self, request=request)
@@ -1459,6 +1464,7 @@ class SendspinServer:
                 msg = f"zeroconf_interfaces must hold IPv4 addresses: {err}"
                 raise ValueError(msg) from err
 
+        self._closing = False
         logger.info("Starting Sendspin server on port %d", port)
         self._app = self._create_web_application()
         self._app_runner = web.AppRunner(self._app)
@@ -1537,7 +1543,11 @@ class SendspinServer:
             self._app = None
 
     async def close(self) -> None:
-        """Close the server and disconnect all active connections."""
+        """Close the server and disconnect all active connections.
+
+        Connections attempted while the server closes are refused with HTTP 503.
+        """
+        self._closing = True
         for task in self._connection_tasks.values():
             task.cancel()
 
