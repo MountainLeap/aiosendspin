@@ -2212,6 +2212,12 @@ class SendspinConnection:
         self._pairing_attempt = None
         self._logger.info("Paired with client %s via %s", self._client_id, method.value)
         self.forget_credential_mismatch()
+        # The stored record replaced any unpaired approval and staged Pairing PSK.
+        client_id = self._client.client_id if self._client is not None else self._client_id
+        assert client_id is not None
+        self._server._signal_trust_changed(  # noqa: SLF001
+            client_id, paired=True, unpaired_approved=False
+        )
         # The client finalized, so the attempt has succeeded and both sides hold the record:
         # a late cancel must not abort it or corrupt the re-handshake. Complete the tail and
         # report the success. An absorbed cancel ends with the pairing in effect.

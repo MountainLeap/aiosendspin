@@ -139,6 +139,25 @@ class ClientCredentialMismatchEvent(SendspinEvent):
 
 
 @dataclass
+class ClientTrustChangedEvent(SendspinEvent):
+    """What the server trusts a client with changed.
+
+    Fired after a pairing completes, after ``SendspinServer.unpair()`` drops a pairing
+    record, and after ``approve_unpaired()`` or ``revoke_unpaired()`` change whether the
+    client is approved for unpaired access. Changing only the approved roles of an
+    existing approval, or repeating a call that changes nothing, fires no event.
+    ``client_id`` is the id the client is registered under, which need not be connected.
+    The flags describe the state after the change.
+    """
+
+    client_id: str
+    paired: bool
+    """Whether the server holds a long-term pairing record for the client."""
+    unpaired_approved: bool
+    """Whether the client is approved for unpaired access."""
+
+
+@dataclass
 class ClientConnectedEvent(SendspinEvent):
     """A client established a transport connection (first or reconnect).
 
@@ -653,6 +672,29 @@ class SendspinServer:
         """Emit a ClientCredentialMismatchEvent (called from SendspinConnection)."""
         self._signal_event(ClientCredentialMismatchEvent(client_id))
 
+    def _signal_trust_changed(
+        self, client_id: str, *, paired: bool, unpaired_approved: bool
+    ) -> None:
+        """Emit a ClientTrustChangedEvent (called from SendspinConnection)."""
+        self._signal_event(
+            ClientTrustChangedEvent(client_id, paired=paired, unpaired_approved=unpaired_approved)
+        )
+
+    async def _trust_state(self, pairing_id: str) -> tuple[bool, bool]:
+        """Return whether the store holds a pairing record and an unpaired approval."""
+        store = self.pairing_store
+        return (
+            await store.record_by_client_id(pairing_id) is not None,
+            await store.unpaired_approval(pairing_id) is not None,
+        )
+
+    def _signal_trust_if_changed(
+        self, client_id: str, before: tuple[bool, bool], after: tuple[bool, bool]
+    ) -> None:
+        """Emit a ClientTrustChangedEvent when the stored trust state differs."""
+        if after != before:
+            self._signal_trust_changed(client_id, paired=after[0], unpaired_approved=after[1])
+
     def _warn_unencrypted_refused(self, peer: str) -> None:
         """Warn once per peer that an unencrypted client was refused."""
         if peer in self._unencrypted_refused_peers:
@@ -1020,8 +1062,10 @@ class SendspinServer:
         """
         connection = self._connection_for(client_id)
         pairing_id = self._pairing_id(client_id)
+        before = await self._trust_state(pairing_id)
         await self.pairing_store.remove_record(pairing_id)
         await self.pairing_store.unstage_pairing_psk(pairing_id)
+        self._signal_trust_if_changed(client_id, before, await self._trust_state(pairing_id))
         connection.forget_credential_mismatch()
         # A Sentinel session ignores server/unpair and stays up, so re-announce what it may
         # now do; a long-term one closes on the message and never sees the activation.
@@ -1036,17 +1080,22 @@ class SendspinServer:
         ``approved_roles`` replaces the approved pairing-required families. ``None`` keeps them.
         """
         pairing_id = self._pairing_id(client_id)
+        before = await self._trust_state(pairing_id)
         if approved_roles is None:
             existing = await self.pairing_store.unpaired_approval(pairing_id)
             approved_roles = existing.approved_roles if existing is not None else frozenset()
         await self.pairing_store.add_unpaired_approval(
             UnpairedApproval(client_id=pairing_id, approved_roles=frozenset(approved_roles))
         )
+        self._signal_trust_if_changed(client_id, before, await self._trust_state(pairing_id))
         await self._refresh_unpaired_approval(client_id)
 
     async def revoke_unpaired(self, client_id: str) -> None:
         """Revoke ``client_id``'s unpaired-playback approval, re-activating it if connected."""
-        await self.pairing_store.remove_unpaired_approval(self._pairing_id(client_id))
+        pairing_id = self._pairing_id(client_id)
+        before = await self._trust_state(pairing_id)
+        await self.pairing_store.remove_unpaired_approval(pairing_id)
+        self._signal_trust_if_changed(client_id, before, await self._trust_state(pairing_id))
         await self._refresh_unpaired_approval(client_id)
 
     async def _refresh_unpaired_approval(self, client_id: str) -> None:
