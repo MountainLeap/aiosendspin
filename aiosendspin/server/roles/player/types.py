@@ -52,6 +52,11 @@ class PlayerRoleProtocol(Protocol):
         """Commands supported via client/state."""
         ...
 
+    @property
+    def effective_format(self) -> SupportedAudioFormat | None:
+        """Return the codec and format currently sent to the player, or None."""
+        ...
+
     def get_supported_formats(self) -> list[SupportedAudioFormat] | None:
         """Return formats both client and server support, in client priority order."""
         ...

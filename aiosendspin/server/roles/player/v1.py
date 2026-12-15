@@ -908,8 +908,14 @@ class PlayerV1Role(Role):
         self._client_format_legacy = True
         self._set_client_format(requested)
 
-    def _effective_format(self) -> tuple[AudioCodec, AudioFormat] | None:
-        """Return the current negotiated (codec, format), or None without requirements."""
+    @property
+    def effective_format(self) -> SupportedAudioFormat | None:
+        """Return the format and codec this player is currently sent, or None.
+
+        Unlike `preferred_format`, which is the request, this is what the encoder
+        produces: Opus is always sent at 16 bit. It is None until the player has
+        audio requirements, that is before it first connects.
+        """
         req = self.get_audio_requirements()
         if req is None:
             return None
@@ -920,13 +926,11 @@ class PlayerV1Role(Role):
             codec = AudioCodec.OPUS
         else:
             codec = AudioCodec.PCM
-        return (
-            codec,
-            AudioFormat(
-                sample_rate=req.sample_rate,
-                bit_depth=req.bit_depth,
-                channels=req.channels,
-            ),
+        return SupportedAudioFormat(
+            codec=codec,
+            channels=req.channels,
+            sample_rate=req.sample_rate,
+            bit_depth=req.bit_depth,
         )
 
     def _begin_format_transition(self) -> None:
@@ -1004,7 +1008,7 @@ class PlayerV1Role(Role):
     def _apply_preferred_format(self) -> None:
         """Re-derive the stream format; restart an active stream only when it changed."""
         # An unchanged format keeps its running encoder instead of rejoining the stream.
-        before = self._effective_format()
+        before = self.effective_format
         self._ensure_preferred_format()
         self._ensure_audio_requirements(force=True)
         # A role still awaiting its client/state (initial or after activation) has not
@@ -1012,11 +1016,7 @@ class PlayerV1Role(Role):
         joining = self._client.connection is not None and (
             not self._client.is_connected or self._client.awaits_role_state(self.role_family)
         )
-        if (
-            not joining
-            and self._client.group.has_active_stream
-            and self._effective_format() != before
-        ):
+        if not joining and self._client.group.has_active_stream and self.effective_format != before:
             self._begin_format_transition()
 
     def _log_if_clamped(self, name: str, value: int, maximum: int) -> None:

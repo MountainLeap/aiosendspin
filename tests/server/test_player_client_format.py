@@ -495,3 +495,46 @@ async def test_channel_change_prunes_without_nesting(mock_server: MagicMock) -> 
     group.prune_transformer_pool()
 
     assert scans.call_count == 1
+
+
+def test_effective_format_reports_pcm_stream(mock_server: MagicMock) -> None:
+    """The effective format names the codec and parameters of the PCM stream sent."""
+    _, role, _ = _make_player(mock_server, [PCM_48K, FLAC_48K])
+
+    assert role.effective_format == PCM_48K
+
+
+def test_effective_format_reports_flac_stream(mock_server: MagicMock) -> None:
+    """The effective format names the FLAC stream when FLAC is the preferred codec."""
+    _, role, _ = _make_player(mock_server, [FLAC_48K, PCM_48K])
+
+    assert role.effective_format == FLAC_48K
+
+
+def test_effective_format_reports_opus_at_16_bit(mock_server: MagicMock) -> None:
+    """Opus is sent at 16 bit even when the preferred format asks for more."""
+    _, role, _ = _make_player(mock_server, [OPUS_48K_24, PCM_48K])
+    role.preferred_format = AudioFormat(sample_rate=48000, bit_depth=24, channels=2)
+
+    assert role.preferred_format is not None
+    assert role.preferred_format.bit_depth == 24
+    assert role.effective_format == OPUS_48K
+
+
+def test_effective_format_follows_client_format(mock_server: MagicMock) -> None:
+    """The effective format changes when the client asks for another declared format."""
+    _, role, _ = _make_player(mock_server, [PCM_48K, FLAC_48K])
+    assert role.effective_format == PCM_48K
+
+    role.on_client_state(_state(FLAC_48K))
+
+    assert role.effective_format == FLAC_48K
+
+
+def test_effective_format_is_none_without_audio_requirements(mock_server: MagicMock) -> None:
+    """A role that never connected has no audio requirements, so no effective format."""
+    client = SendspinClient(mock_server, client_id="p1")
+    SendspinGroup(mock_server, client)
+    role = PlayerV1Role(client=client)
+
+    assert role.effective_format is None
