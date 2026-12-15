@@ -7214,3 +7214,150 @@ async def test_commit_is_not_delayed_by_a_saturated_default_executor() -> None:
         release.set()
         await asyncio.gather(*blockers)
         default_executor.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_flush_audio_returns_end_of_padded_flac_frame(mock_loop: Any) -> None:
+    """The returned end includes the silence padding of the final FLAC frame."""
+    group = _DummyGroup(clients=[])
+    transformer = group.transformer_pool.get_or_create(
+        FlacEncoder,
+        channel_id=MAIN_CHANNEL.int,
+        sample_rate=48000,
+        bit_depth=16,
+        channels=2,
+        frame_duration_us=25_000,
+    )
+    role = _DummyRole(
+        AudioRequirements(
+            sample_rate=48000,
+            bit_depth=16,
+            channels=2,
+            transformer=transformer,
+            channel_id=MAIN_CHANNEL,
+            frame_duration_us=25_000,
+        )
+    )
+    group.clients.append(_DummyClient([role]))
+    stream = PushStream(loop=mock_loop, clock=ManualClock(now_us_value=1_000_000), group=group)
+
+    frame_count = 2 * transformer.frame_samples + 1000
+    stream.prepare_audio(
+        bytes(frame_count * 4), AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+    )
+    play_start_us = await stream.commit_audio()
+    end_us = await stream.flush_audio()
+
+    last = role.received[-1]
+    assert end_us == last.timestamp_us + last.duration_us
+    committed_end_us = play_start_us + frame_count * 1_000_000 // 48000
+    assert end_us > committed_end_us
+
+
+@pytest.mark.asyncio
+async def test_flush_audio_returns_end_after_resampler_tail(mock_loop: Any) -> None:
+    """The returned end covers the resampler tail that flush_audio() delivers."""
+    group = _DummyGroup(clients=[])
+    role = _pcm_passthrough_role(group)
+    stream = PushStream(loop=mock_loop, clock=ManualClock(now_us_value=1_000_000), group=group)
+
+    # 100 ms at 44.1 kHz resampled to the role's 48 kHz.
+    pcm = b"\x00\x10" * 2 * 4410
+    stream.prepare_audio(pcm, AudioFormat(sample_rate=44100, bit_depth=16, channels=2))
+    await stream.commit_audio()
+    end_before_flush_us = max(c.timestamp_us + c.duration_us for c in role.received)
+
+    end_us = await stream.flush_audio()
+
+    last = role.received[-1]
+    assert end_us == last.timestamp_us + last.duration_us
+    assert end_us > end_before_flush_us
+
+
+@pytest.mark.asyncio
+async def test_flush_audio_returns_none_without_delivered_audio(mock_loop: Any) -> None:
+    """There is no end before any audio was delivered, after stop() or after clear()."""
+    group = _DummyGroup(clients=[])
+    _pcm_passthrough_role(group)
+    stream = PushStream(loop=mock_loop, clock=ManualClock(now_us_value=1_000_000), group=group)
+    assert await stream.flush_audio() is None
+
+    stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+    await stream.commit_audio()
+    assert await stream.flush_audio() is not None
+
+    stream.clear()
+    assert await stream.flush_audio() is None
+
+    stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+    await stream.commit_audio()
+    stream.stop()
+    assert await stream.flush_audio() is None
+
+
+@pytest.mark.asyncio
+async def test_wait_until_played_waits_for_the_end_on_the_stream_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """wait_until_played() does not return before the end plus the margin."""
+    clock = ManualClock(now_us_value=1_000_000)
+    group = _DummyGroup(clients=[])
+    role = _pcm_passthrough_role(group)
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=clock, group=group)
+    stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+    await stream.commit_audio()
+    end_us = await stream.flush_audio()
+    assert end_us == role.received[-1].timestamp_us + role.received[-1].duration_us
+
+    real_sleep = asyncio.sleep
+
+    async def _settle() -> None:
+        for _ in range(10):
+            await real_sleep(0)
+
+    pending_sleeps: list[asyncio.Future[None]] = []
+    requested_s: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        requested_s.append(delay)
+        future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        pending_sleeps.append(future)
+        await future
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+    margin_us = 40_000
+    task = asyncio.ensure_future(stream.wait_until_played(margin_us=margin_us))
+    await _settle()
+    assert not task.done()
+    assert requested_s == [(end_us + margin_us - clock.now_us()) / 1_000_000]
+
+    # The wait ends when the clock reaches the end, not when a timer fires early.
+    clock.advance_us(end_us + margin_us - clock.now_us() - 1)
+    pending_sleeps[-1].set_result(None)
+    await _settle()
+    assert not task.done()
+
+    clock.advance_us(1)
+    pending_sleeps[-1].set_result(None)
+    await asyncio.wait_for(task, timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_wait_until_played_returns_when_there_is_nothing_to_wait_for() -> None:
+    """The wait returns at once without delivered audio, and a stop() ends it early."""
+    clock = ManualClock(now_us_value=1_000_000)
+    group = _DummyGroup(clients=[])
+    _pcm_passthrough_role(group)
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=clock, group=group)
+    await asyncio.wait_for(stream.wait_until_played(), timeout=1)
+
+    stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+    await stream.commit_audio()
+    task = asyncio.ensure_future(stream.wait_until_played())
+    await asyncio.sleep(0.01)
+    assert not task.done()
+
+    stream.stop()
+    await asyncio.wait_for(task, timeout=1)
+    await asyncio.wait_for(stream.wait_until_played(), timeout=1)

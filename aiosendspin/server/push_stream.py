@@ -1001,6 +1001,10 @@ class PushStream:
         self._stream_generation = 0
         # Generation that flush_audio() ran in, so catch-ups finishing after it drain their tail.
         self._flushed_generation: int | None = None
+        # Latest end (stream clock, us) of any chunk delivered to a role in this generation.
+        self._delivered_end_us: int | None = None
+        # Set by stop() and clear() to end a wait_until_played() early.
+        self._playback_wake = asyncio.Event()
         # Pending audio per channel: channel_id -> (pcm_bytes, audio_format)
         self._channel_buffers: dict[UUID, tuple[bytes, AudioFormat]] = {}
         # Per-channel timing: channel_id -> next_chunk_start_us
@@ -2311,9 +2315,16 @@ class PushStream:
                             continue
                         del self._resume_at_us[role]
                         not_before_us = None
+                    self._note_delivered(audio_chunk)
                     role.on_audio_chunk(audio_chunk)
 
         return cache_results
+
+    def _note_delivered(self, chunk: AudioChunk) -> None:
+        """Extend the delivered end of the stream to the end of `chunk`."""
+        end_us = chunk.timestamp_us + chunk.duration_us
+        if self._delivered_end_us is None or end_us > self._delivered_end_us:
+            self._delivered_end_us = end_us
 
     async def _deliver_audio_to_roles(
         self,
@@ -2437,6 +2448,7 @@ class PushStream:
                 duration_us=cached_chunk.duration_us,
                 byte_count=cached_chunk.byte_count,
             )
+            self._note_delivered(chunk)
             role.on_audio_chunk(chunk)
 
         if skipped_late > 0:
@@ -3362,7 +3374,7 @@ class PushStream:
         self._catchup_roles.clear()
         self._catchup_encoders.clear()
 
-    async def flush_audio(self) -> None:
+    async def flush_audio(self) -> int | None:
         """
         Deliver audio still buffered in the resamplers and encoders after the final commit.
 
@@ -3373,10 +3385,17 @@ class PushStream:
         audio. The last frame is padded with silence, so only stop() or clear() may
         follow. stop() and clear() discard the buffered audio instead.
 
-        Does nothing if the stream is stopped.
+        Returns the end of the audio delivered in the current stream generation, in
+        microseconds on the stream clock: the latest timestamp plus duration of any
+        delivered chunk. It includes the silence padding of the last frame and the
+        resampler tail, so it can lie past the end of the committed PCM. Timestamps
+        are the times at which the audio is heard, so the end does not include the
+        players' output delay. Returns None, and does nothing else, if the stream is
+        stopped or no audio was delivered since the stream started or was cleared.
+        Use `wait_until_played` to wait for the end.
         """
         if self._is_stopped:
-            return
+            return None
         flush_generation = self._stream_generation
 
         # Joins wait for the tail like they wait for a commit, so their replay includes it.
@@ -3384,21 +3403,50 @@ class PushStream:
         try:
             async with self._commit_dsp_lock:
                 if not self._is_generation_active(flush_generation):
-                    return
+                    return None
                 self._flushed_generation = flush_generation
                 groups, roles_by_transform = self._collect_flush_groups()
                 if not groups:
-                    return
+                    return self._delivered_end_us
                 flushed = await _run_off_loop(self._flush_pipelines, groups, flush_generation)
                 if not self._is_generation_active(flush_generation):
-                    return
+                    return None
                 cache_results = self._cache_and_deliver(flushed, roles_by_transform)
                 for cache_key, chunks in cache_results.items():
                     self._role_chunk_cache[cache_key].extend(chunks)
                 self._prune_role_chunk_cache()
+                return self._delivered_end_us
         finally:
             self._commit_in_flight -= 1
             self._release_deferred_joins()
+
+    async def wait_until_played(self, *, margin_us: int = 0) -> None:
+        """
+        Wait until the audio delivered so far has finished playing.
+
+        Waits on the stream clock until the end that `flush_audio` returns, plus
+        `margin_us`. The end is read when this is called, so audio committed later is
+        not waited for. Returns at once when there is no end, and as soon as stop() or
+        clear() discards the audio.
+
+        :param margin_us: Extra time to wait after the end, in microseconds.
+        """
+        generation = self._stream_generation
+        if self._is_stopped or self._delivered_end_us is None:
+            return
+        target_us = self._delivered_end_us + margin_us
+        while self._is_generation_active(generation):
+            remaining_us = target_us - self._clock.now_us()
+            if remaining_us <= 0:
+                return
+            self._playback_wake.clear()
+            timer = asyncio.ensure_future(asyncio.sleep(remaining_us / 1_000_000))
+            woken = asyncio.ensure_future(self._playback_wake.wait())
+            try:
+                await asyncio.wait((timer, woken), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                timer.cancel()
+                woken.cancel()
 
     def _collect_flush_groups(
         self,
@@ -3546,6 +3594,8 @@ class PushStream:
             return
         self._is_stopped = True
         self._audio_roles_changed.set()
+        self._playback_wake.set()
+        self._delivered_end_us = None
         self._stream_generation += 1
         self._pending_join_roles.clear()
 
@@ -3590,6 +3640,8 @@ class PushStream:
         # coroutine bails out before delivering chunks under the new epoch.
         self._stream_generation += 1
         self._audio_roles_changed.set()
+        self._playback_wake.set()
+        self._delivered_end_us = None
 
         # Clear pending audio
         self._channel_buffers.clear()
@@ -3812,6 +3864,8 @@ class PushStream:
             if timing_us > timestamp_us:
                 self._channel_timing[channel_id] = timestamp_us
                 self._channel_timing_residue[channel_id] = 0
+        if self._delivered_end_us is not None:
+            self._delivered_end_us = min(self._delivered_end_us, timestamp_us)
         self._resamplers.clear()
         if keys:
             self._seed_live_resamplers(
